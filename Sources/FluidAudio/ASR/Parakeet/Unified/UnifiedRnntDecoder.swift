@@ -29,6 +29,14 @@ final class UnifiedRnntDecoder {
     private var cState: MLMultiArray
     private var lastToken: Int32
 
+    /// Sentence-ending punctuation ids (".", "?", "!") whose probability the
+    /// decoder tracks on blank steps. Empty (the default) disables tracking.
+    var terminalPunctuationIds: Set<Int> = []
+    /// The likeliest terminal punctuation the joint offered since the last
+    /// emitted token, on a step where blank won. Carried across decode passes
+    /// like the rest of the decoder state; cleared by an emission or `reset()`.
+    private(set) var trailingPunctuation: (token: Int, prob: Float)?
+
     // Per-step Core ML calls spent about two thirds of their time allocating
     // and binding fresh inputs and outputs rather than computing. Inputs are
     // filled in place and outputs land in buffers made once (`outputBackings`).
@@ -84,6 +92,7 @@ final class UnifiedRnntDecoder {
         hState = try Self.zeroState(config: config)
         cState = try Self.zeroState(config: config)
         lastToken = Int32(config.blankIdx)
+        trailingPunctuation = nil
     }
 
     /// Greedy RNNT over encoder frames `frameRange` of `encoded` [1, D, T].
@@ -118,8 +127,10 @@ final class UnifiedRnntDecoder {
                 let tokenId = Self.firstInt32(of: tokenArray)
 
                 if tokenId == Int32(config.blankIdx) {
+                    if !terminalPunctuationIds.isEmpty { noteTrailingPunctuation(jointOutput) }
                     break
                 }
+                trailingPunctuation = nil
                 let prob = jointOutput.featureValue(for: "token_prob")?.multiArrayValue.map(Self.firstFloat) ?? 0
                 emissions.append(
                     Emission(token: Int(tokenId), frame: globalFrameOffset + t, prob: prob)
@@ -136,6 +147,64 @@ final class UnifiedRnntDecoder {
         try Self.copy(workH, into: hState)
         try Self.copy(workC, into: cState)
         return emissions
+    }
+
+    /// Records the likeliest terminal punctuation among the joint's top-k on a
+    /// blank step, as a softmax over the returned top-k logits (the remaining
+    /// vocabulary carries negligible mass next to them).
+    private func noteTrailingPunctuation(_ output: MLFeatureProvider) {
+        guard let ids = output.featureValue(for: "top_k_ids")?.multiArrayValue,
+            let logits = output.featureValue(for: "top_k_logits")?.multiArrayValue
+        else { return }
+        let values = (0..<logits.count).map { logits[$0].floatValue }
+        let maxLogit = values.max() ?? 0
+        let total = values.reduce(Float(0)) { $0 + exp($1 - maxLogit) }
+        for index in 0..<min(ids.count, values.count) {
+            let token = ids[index].intValue
+            guard terminalPunctuationIds.contains(token) else { continue }
+            let prob = exp(values[index] - maxLogit) / total
+            if prob > (trailingPunctuation?.prob ?? 0) {
+                trailingPunctuation = (token, prob)
+            }
+        }
+    }
+
+    /// The terminal punctuation to append when a recording ends, or `nil`.
+    ///
+    /// Parakeet Unified often hears a sentence end yet lets blank win every
+    /// remaining frame (".": 0.2 vs blank: 0.8), so greedy decoding stops
+    /// without the period or question mark. At the end of the audio there are
+    /// no frames left for it to win, so when the joint offered terminal
+    /// punctuation with at least `threshold` probability after the last
+    /// emitted token, that token is appended. Nothing is appended after a
+    /// punctuation token (`punctuationIds`, which includes commas) or to an
+    /// empty transcript.
+    static func finalPunctuation(
+        lastToken: Int?,
+        candidate: (token: Int, prob: Float)?,
+        threshold: Float?,
+        punctuationIds: Set<Int>
+    ) -> Int? {
+        guard let threshold, let lastToken, let candidate, !punctuationIds.contains(lastToken),
+            candidate.prob >= threshold
+        else { return nil }
+        return candidate.token
+    }
+
+    /// Ids of the terminal punctuation pieces (".", "?", "!") and of every
+    /// punctuation-only piece (terminal ones, commas, ...) in `vocabulary`.
+    static func punctuationIds(vocabulary: [Int: String]) -> (terminal: Set<Int>, all: Set<Int>) {
+        var terminal = Set<Int>()
+        var all = Set<Int>()
+        for (id, piece) in vocabulary {
+            let text = piece.replacingOccurrences(of: "\u{2581}", with: "")
+            guard !text.isEmpty,
+                text.unicodeScalars.allSatisfy({ CharacterSet.punctuationCharacters.contains($0) })
+            else { continue }
+            all.insert(id)
+            if [".", "?", "!"].contains(text) { terminal.insert(id) }
+        }
+        return (terminal, all)
     }
 
     private struct DecoderStep {

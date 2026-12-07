@@ -52,6 +52,8 @@ public actor StreamingUnifiedAsrManager {
     // engine is intended to run for hours).
     private var accumulatedTokenIds: [Int] = []
     private var transcriptCache: String = ""
+    /// Punctuation-only token ids; filled when `finalPunctuationThreshold` is set.
+    private var punctuationIds: Set<Int> = []
     // Per-token timings (start/end in seconds) since the last `consumeTokenTimings()`.
     // The greedy RNNT decoder already reports each emission's global encoder frame;
     // surfacing it lets downstream consumers do word→speaker attribution without
@@ -164,6 +166,11 @@ public actor StreamingUnifiedAsrManager {
         self.rnntDecoder = try UnifiedRnntDecoder(
             decoderModel: decoder!, jointDecisionModel: jointDecision!, config: config
         )
+        if config.finalPunctuationThreshold != nil, let tokenizer {
+            let ids = UnifiedRnntDecoder.punctuationIds(vocabulary: tokenizer.vocabulary)
+            rnntDecoder?.terminalPunctuationIds = ids.terminal
+            punctuationIds = ids.all
+        }
         self.swiftMel = UnifiedMelExtractor(windowSamples: config.windowSamples, nMels: config.melFeatures)
 
         logger.info("\(config.family.displayName) models loaded (latency \(config.latencyMs)ms).")
@@ -275,6 +282,7 @@ public actor StreamingUnifiedAsrManager {
     public func finish() async throws -> String {
         guard tokenizer != nil else { throw ASRError.notInitialized }
         try await processAvailableWindows(isFinal: true)
+        appendFinalPunctuation()
         await maybeRescoreSegment(force: true)
         return currentTranscript()
     }
@@ -417,6 +425,34 @@ public actor StreamingUnifiedAsrManager {
         let emissions = try rnntDecoder.decode(
             encoded: encoded, frameRange: range, globalFrameOffset: plan.bufferStartFrame
         )
+        record(emissions)
+        processedChunks += 1
+
+        if !emissions.isEmpty, let callback = partialCallback {
+            callback(currentTranscript())
+        }
+    }
+
+    /// At the end of the stream, append the terminal punctuation the decoder
+    /// heard but never emitted (see `UnifiedConfig.finalPunctuationThreshold`).
+    private func appendFinalPunctuation() {
+        guard
+            let token = UnifiedRnntDecoder.finalPunctuation(
+                lastToken: accumulatedTokenIds.last,
+                candidate: rnntDecoder?.trailingPunctuation,
+                threshold: config.finalPunctuationThreshold,
+                punctuationIds: punctuationIds
+            ), let prob = rnntDecoder?.trailingPunctuation?.prob
+        else { return }
+        let frame = max(0, windower.decodedFrames - 1)
+        record([UnifiedRnntDecoder.Emission(token: token, frame: frame, prob: prob)])
+        if let callback = partialCallback {
+            callback(currentTranscript())
+        }
+    }
+
+    /// Appends decoded tokens to the transcript and token timings.
+    private func record(_ emissions: [UnifiedRnntDecoder.Emission]) {
         accumulatedTokenIds.append(contentsOf: emissions.map(\.token))
         if let tokenizer = tokenizer {
             let secondsPerFrame = Double(config.frameSamples) / Double(config.sampleRate)
@@ -459,11 +495,6 @@ public actor StreamingUnifiedAsrManager {
                     transcriptCache += text
                 }
             }
-        }
-        processedChunks += 1
-
-        if !emissions.isEmpty, let callback = partialCallback {
-            callback(currentTranscript())
         }
     }
 

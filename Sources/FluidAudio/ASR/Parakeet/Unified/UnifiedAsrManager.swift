@@ -54,6 +54,8 @@ public actor UnifiedAsrManager {
     private var jointDecision: MLModel?
     private var rnntDecoder: UnifiedRnntDecoder?
     private var tokenizer: Tokenizer?
+    /// Punctuation-only token ids; filled when `finalPunctuationThreshold` is set.
+    private var punctuationIds: Set<Int> = []
 
     // Log-mel features are computed natively in Swift (`AudioMelSpectrogram` +
     // NeMo per_feature normalization); the model ships no CoreML preprocessor.
@@ -145,6 +147,11 @@ public actor UnifiedAsrManager {
         self.rnntDecoder = try UnifiedRnntDecoder(
             decoderModel: decoder!, jointDecisionModel: jointDecision!, config: config
         )
+        if config.finalPunctuationThreshold != nil, let tokenizer {
+            let ids = UnifiedRnntDecoder.punctuationIds(vocabulary: tokenizer.vocabulary)
+            rnntDecoder?.terminalPunctuationIds = ids.terminal
+            punctuationIds = ids.all
+        }
         self.swiftMel = UnifiedMelExtractor(windowSamples: layout.windowSamples, nMels: config.melFeatures)
 
         logger.info("\(config.family.displayName) offline models loaded (15 s window, 2 s overlap).")
@@ -471,7 +478,18 @@ public actor UnifiedAsrManager {
         }
 
         merged.sort { $0.timestamp < $1.timestamp }
-        return merger.collapseSeamWordDuplicates(merged, vocabulary: tokenizer.vocabulary)
+        var tokens = merger.collapseSeamWordDuplicates(merged, vocabulary: tokenizer.vocabulary)
+        // The decoder state is the last window's, which ends the audio.
+        if let token = UnifiedRnntDecoder.finalPunctuation(
+            lastToken: tokens.last?.token,
+            candidate: rnntDecoder?.trailingPunctuation,
+            threshold: config.finalPunctuationThreshold,
+            punctuationIds: punctuationIds
+        ), let prob = rnntDecoder?.trailingPunctuation?.prob {
+            let lastFrame = max(tokens.last?.timestamp ?? 0, (samples.count - 1) / config.frameSamples)
+            tokens.append((token: token, timestamp: lastFrame, confidence: prob, duration: 0))
+        }
+        return tokens
     }
 
     /// Transcribe an audio buffer (any format; resampled to 16 kHz mono).
