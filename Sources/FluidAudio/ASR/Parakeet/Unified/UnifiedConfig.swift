@@ -153,6 +153,15 @@ public struct UnifiedConfig: Sendable {
     /// Timing" in Documentation/ASR/LongTranscription.md.
     public let seamTimingRealignment: Bool
 
+    /// End-of-recording punctuation: when the audio ends and the joint offered
+    /// ".", "?" or "!" with at least this probability after the last emitted
+    /// token, without it ever beating blank, append it. Parakeet Unified hears
+    /// most sentence ends but often lets blank win every remaining frame, so the
+    /// final period or question mark goes missing. `nil` (the default) keeps
+    /// plain greedy decoding. 0.05 measured best on dictation; see
+    /// `UnifiedRnntDecoder.finalPunctuation`.
+    public let finalPunctuationThreshold: Float?
+
     /// Default streaming export: [70, 13, 13] = 5.6 s left, 1.04 s chunk,
     /// 1.04 s right (2.08 s theoretical latency — the model card's best-WER
     /// streaming mode). The offline batch path is unaffected by these values.
@@ -168,6 +177,7 @@ public struct UnifiedConfig: Sendable {
         blankIdx: Int? = nil,
         maxSymbolsPerFrame: Int = 10,
         seamTimingRealignment: Bool = true,
+        finalPunctuationThreshold: Float? = nil,
         family: UnifiedModelFamily = .parakeetEnglish
     ) {
         self.family = family
@@ -182,6 +192,7 @@ public struct UnifiedConfig: Sendable {
         self.blankIdx = blankIdx ?? family.blankIdx
         self.maxSymbolsPerFrame = maxSymbolsPerFrame
         self.seamTimingRealignment = seamTimingRealignment
+        self.finalPunctuationThreshold = finalPunctuationThreshold
     }
 
     // MARK: Streaming-window derived sizes
